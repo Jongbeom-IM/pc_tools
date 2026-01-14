@@ -412,15 +412,13 @@ class PortManager:
                     
                     # Log packet transmission
                     if self.debug_mode:
-                        # Detailed hex dump in debug mode
+                        # Full packet hex dump in debug mode
                         hex_full = packet.hex().upper()
-                        # Format: XX XX XX XX ...
-                        hex_formatted = ' '.join([hex_full[i:i+2] for i in range(0, min(len(hex_full), 80), 2)])
-                        if len(hex_full) > 80:
-                            hex_formatted += "..."
+                        # Format: XX XX XX XX ... (전체)
+                        hex_formatted = ' '.join([hex_full[i:i+2] for i in range(0, len(hex_full), 2)])
                         self.log_queue.put((
                             time.time(),
-                            f"[TX] Sample Packet #{idx}/{len(packets)}: {len(packet)} bytes\n      Hex: {hex_formatted}",
+                            f"[TX] Sample Packet #{idx}/{len(packets)}: {len(packet)} bytes\n      Full Hex: {hex_formatted}",
                             "tx"
                         ))
                     else:

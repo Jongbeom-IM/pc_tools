@@ -101,11 +101,12 @@ class DataSegment:
         return table
 
 class CommandGenerator:
-    def __init__(self, version: int = 0, app_process_id: int = 0):
+    def __init__(self, version: int = 0, app_process_id: int = 0, debug: bool = False):
         self.version = version & 0x07 # 3 bits
         self.app_process_id = app_process_id & 0x7FF # 11 bits
         self.sequence_count = 0
         self.msg_id = 0
+        self.debug = debug
 
     def generate_packet(self,
                         data,  # DataSegment 또는 bytes
@@ -171,6 +172,15 @@ class CommandGenerator:
             packet = primary_header + chunk
             crc = self._calculate_crc16(packet)
             packet += struct.pack('>H', crc)
+            
+            if self.debug:
+                print(f"\n=== 패킷 #{packet_index + 1} ===")
+                print(f"Primary Header (6B): {' '.join(f'{b:02X}' for b in primary_header)}")
+                print(f"Data Length: {len(chunk)} bytes")
+                print(f"CRC (2B): {crc:04X}")
+                print(f"Total Packet Size: {len(packet)} bytes")
+                print(f"Full Packet: {' '.join(f'{b:02X}' for b in packet)}")
+            
             self.sequence_count = (self.sequence_count + 1) & 0x3F
             
             packets.append(packet)
@@ -241,7 +251,7 @@ if __name__ == "__main__":
     print("CCSDS Command Generator - 파형 생성 테스트")
     print("=" * 70)
     
-    gen = CommandGenerator(version=0, app_process_id=100)
+    gen = CommandGenerator(version=0, app_process_id=100, debug=True)
 
     gen.reset_sequence_count()
     large_sine = DataSegment(waveform_type=WaveformType.SINE, num_samples=512)
