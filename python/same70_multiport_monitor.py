@@ -98,6 +98,81 @@ class CommunicationStats:
             self.packets_lost = self.packets_sent - self.packets_received
             self.packet_loss_rate = (self.packets_lost / self.packets_sent) * 100
 
+
+@dataclass
+class TxPacketFormatConfig:
+    """TX Packet format configuration for custom packet transmission."""
+    # Preset name
+    preset_name: str = "CCSDS"
+    
+    # Marker bytes (e.g., "FF" or "FF AA")
+    use_marker: bool = False
+    marker_bytes: str = "FF"
+    
+    # Channel ID
+    use_channel_id: bool = False
+    channel_id_size: int = 1  # bytes
+    channel_id_base: int = 1  # starting channel ID value for port 0
+    
+    # Length field
+    use_length_field: bool = False
+    length_field_size: int = 2  # bytes
+    length_includes_header: bool = False  # length includes header itself
+    
+    # CRC
+    use_crc: bool = True
+    crc_type: str = "CRC16_CCITT"  # CRC16_CCITT, CRC8, CRC32, CHECKSUM
+    
+    # Use CCSDS header (when enabled, uses CommandGenerator)
+    use_ccsds_header: bool = True
+    
+    # Payload options
+    waveform_type: str = "SINE"
+    num_samples: int = 512
+    max_packet_size: int = 256
+    
+    def get_marker_bytes(self) -> bytes:
+        """Convert marker string to bytes."""
+        if not self.use_marker:
+            return b''
+        try:
+            return bytes.fromhex(self.marker_bytes.replace(' ', ''))
+        except ValueError:
+            return b'\xFF'
+    
+    def calculate_crc(self, data: bytes) -> bytes:
+        """Calculate CRC/checksum for the data."""
+        if self.crc_type == "CRC16_CCITT":
+            crc = 0xFFFF
+            for byte in data:
+                crc ^= (byte << 8)
+                for _ in range(8):
+                    if crc & 0x8000:
+                        crc = (crc << 1) ^ 0x1021
+                    else:
+                        crc <<= 1
+                    crc &= 0xFFFF
+            return crc.to_bytes(2, 'big')
+        elif self.crc_type == "CRC8":
+            crc = 0x00
+            for byte in data:
+                crc ^= byte
+                for _ in range(8):
+                    if crc & 0x80:
+                        crc = (crc << 1) ^ 0x07
+                    else:
+                        crc <<= 1
+                    crc &= 0xFF
+            return bytes([crc])
+        elif self.crc_type == "CRC32":
+            import binascii
+            crc = binascii.crc32(data) & 0xFFFFFFFF
+            return crc.to_bytes(4, 'big')
+        elif self.crc_type == "CHECKSUM":
+            checksum = sum(data) & 0xFF
+            return bytes([checksum])
+        return b''
+
 @dataclass
 class PendingPacket:
     """Pending packet for latency measurement."""
@@ -143,6 +218,47 @@ class PortManager:
         self.rx_buffer = bytearray()
         # 패킷 시작 헤더는 30 0X (X = 0~5)
         
+        # Store current baudrate for timing calculations
+        self.current_baudrate = 115200
+        
+    @staticmethod
+    def calculate_transmission_time(total_bytes: int, baudrate: int) -> float:
+        """Calculate packet transmission time in seconds.
+        
+        Assumes 8N1 format: 10 bits per byte (1 start + 8 data + 1 stop).
+        
+        Args:
+            total_bytes: Total number of bytes to transmit
+            baudrate: Serial port baud rate
+            
+        Returns:
+            Transmission time in seconds
+        """
+        bits_per_byte = 10  # 8N1 format: 1 start + 8 data + 1 stop
+        total_bits = total_bytes * bits_per_byte
+        return total_bits / baudrate
+    
+    @staticmethod
+    def calculate_required_delay(user_interval: float, transmission_time: float) -> tuple:
+        """Calculate the required delay to achieve desired packet interval.
+        
+        Args:
+            user_interval: User-specified interval between packet starts (seconds)
+            transmission_time: Time needed to transmit the packet (seconds)
+            
+        Returns:
+            Tuple of (actual_delay, is_achievable, effective_interval)
+            - actual_delay: The delay to use after transmission
+            - is_achievable: Whether the desired interval is achievable
+            - effective_interval: The actual interval that will be achieved
+        """
+        if user_interval <= transmission_time:
+            # Cannot achieve desired interval - send as fast as possible
+            return (0.001, False, transmission_time + 0.001)  # Minimal delay for thread safety
+        else:
+            actual_delay = user_interval - transmission_time
+            return (actual_delay, True, user_interval)
+        
     def _parse_packet_length(self, buffer, start_idx) -> Optional[int]:
         """Parse packet length from header.
         Header structure (6 bytes):
@@ -176,6 +292,7 @@ class PortManager:
             
             self.is_connected = True
             self.running = True
+            self.current_baudrate = baudrate  # Store for timing calculations
             
             # Start communication threads
             self.rx_thread = threading.Thread(target=self._rx_worker, daemon=True)
@@ -373,14 +490,19 @@ class PortManager:
             
         self.last_cleanup_time = current_time
     
-    def send_sample_packets(self, waveform_type: WaveformType, num_samples: int, max_packet_size: int):
-        """Send sample packets using CommandGenerator."""
+    def send_sample_packets(self, waveform_type: WaveformType, num_samples: int, max_packet_size: int, tx_config: Optional[TxPacketFormatConfig] = None):
+        """Send sample packets using CommandGenerator or custom format.
+        
+        Returns:
+            Tuple of (num_packets_sent, total_bytes_sent)
+        """
         if not self.is_connected:
-            return
+            return (0, 0)
         
         try:
             # Create data segment
             data_segment = DataSegment(waveform_type=waveform_type, num_samples=num_samples)
+            data_bytes = data_segment.to_bytes()
             
             # DEBUG: Log waveform generation
             if self.debug_mode:
@@ -391,24 +513,32 @@ class PortManager:
                     "info"
                 ))
             
-            # Generate packets (may be split into multiple packets)
-            packets = self.cmd_generator.generate_packet(data_segment, max_packet_size=max_packet_size)
+            # Use CCSDS format (default) or custom format
+            if tx_config is None or tx_config.use_ccsds_header:
+                # Generate packets using CommandGenerator (CCSDS format)
+                packets = self.cmd_generator.generate_packet(data_segment, max_packet_size=max_packet_size)
+            else:
+                # Generate custom format packets
+                packets = self._generate_custom_packets(data_bytes, max_packet_size, tx_config)
             
             # DEBUG: Log packet generation info
             if self.debug_mode:
-                total_data_size = len(data_segment.to_bytes())
+                total_data_size = len(data_bytes)
+                format_type = "CCSDS" if (tx_config is None or tx_config.use_ccsds_header) else "Custom"
                 self.log_queue.put((
                     time.time(),
-                    f"[DEBUG] Generated {len(packets)} packet(s), Total data: {total_data_size} bytes, Max packet size: {max_packet_size} bytes",
+                    f"[DEBUG] Generated {len(packets)} packet(s) [{format_type}], Total data: {total_data_size} bytes, Max packet size: {max_packet_size} bytes",
                     "info"
                 ))
             
-            # Send all packets
+            # Send all packets and track total bytes
+            total_bytes_sent = 0
             for idx, packet in enumerate(packets, 1):
                 if self.serial_port and self.serial_port.is_open:
                     self.serial_port.write(packet)
                     self.serial_port.flush()
                     self.stats.packets_sent += 1
+                    total_bytes_sent += len(packet)
                     
                     # Log packet transmission
                     if self.debug_mode:
@@ -433,15 +563,81 @@ class PortManager:
             # Summary log
             self.log_queue.put((
                 time.time(),
-                f"✓ Sent {len(packets)} sample packet(s) successfully",
+                f"✓ Sent {len(packets)} sample packet(s), {total_bytes_sent} bytes total",
                 "info"
             ))
             
-            return len(packets)
+            return (len(packets), total_bytes_sent)
             
         except Exception as e:
             self.log_queue.put((time.time(), f"✗ Sample packet error: {e}", "error"))
-            return 0
+            return (0, 0)
+    
+    def _generate_custom_packets(self, data_bytes: bytes, max_packet_size: int, config: TxPacketFormatConfig) -> List[bytes]:
+        """Generate custom format packets from data."""
+        packets = []
+        
+        # Calculate header overhead
+        header_size = 0
+        if config.use_marker:
+            header_size += len(config.get_marker_bytes())
+        if config.use_channel_id:
+            header_size += config.channel_id_size
+        if config.use_length_field:
+            header_size += config.length_field_size
+        
+        crc_size = 0
+        if config.use_crc:
+            crc_sizes = {"CRC16_CCITT": 2, "CRC8": 1, "CRC32": 4, "CHECKSUM": 1}
+            crc_size = crc_sizes.get(config.crc_type, 0)
+        
+        # Calculate max data per packet
+        max_data_per_packet = max_packet_size - header_size - crc_size
+        if max_data_per_packet <= 0:
+            max_data_per_packet = max_packet_size  # Fallback
+        
+        # Split data into chunks
+        offset = 0
+        while offset < len(data_bytes):
+            chunk = data_bytes[offset:offset + max_data_per_packet]
+            
+            # Build packet
+            packet = b''
+            
+            # Add marker
+            if config.use_marker:
+                packet += config.get_marker_bytes()
+            
+            # Add channel ID
+            if config.use_channel_id:
+                ch_id = config.channel_id_base + self.port_id
+                packet += ch_id.to_bytes(config.channel_id_size, 'big')
+            
+            # Add length field (placeholder, will be updated)
+            len_pos = len(packet)
+            if config.use_length_field:
+                packet += b'\x00' * config.length_field_size
+            
+            # Add data
+            packet += chunk
+            
+            # Calculate and set length field
+            if config.use_length_field:
+                if config.length_includes_header:
+                    length_value = len(packet) + crc_size
+                else:
+                    length_value = len(chunk) + crc_size
+                length_bytes = length_value.to_bytes(config.length_field_size, 'big')
+                packet = packet[:len_pos] + length_bytes + packet[len_pos + config.length_field_size:]
+            
+            # Add CRC
+            if config.use_crc:
+                packet += config.calculate_crc(packet)
+            
+            packets.append(packet)
+            offset += max_data_per_packet
+        
+        return packets
 
 class MultiPortCommMonitor:
     """Main GUI application for multi-port SAME70-XPLD communication monitoring."""
@@ -457,6 +653,9 @@ class MultiPortCommMonitor:
         self.auto_test_threads = {}
         self.sample_packet_threads = {}  # Sample packet sending threads
         self.command_lists = {}  # Store command lists for each port
+        
+        # TX Packet format configuration (per port)
+        self.tx_packet_configs = {i: TxPacketFormatConfig() for i in range(6)}
         
         # GUI setup
         self.setup_gui()
@@ -474,6 +673,9 @@ class MultiPortCommMonitor:
         
         # Port Configuration Tab
         self.setup_port_config_tab(main_notebook)
+        
+        # TX Packet Format Tab
+        self.setup_tx_packet_format_tab(main_notebook)
         
         # Status Monitoring Tab
         self.setup_status_tab(main_notebook)
@@ -604,8 +806,15 @@ class MultiPortCommMonitor:
         )
         widgets['auto_test_cb'].grid(row=1, column=4, pady=(5, 0))
         
-        # Auto test interval
-        ttk.Label(port_frame, text="Interval(s):").grid(row=1, column=5, sticky="w", padx=(5, 5), pady=(5, 0))
+        # Auto test interval with tooltip
+        interval_label = ttk.Label(port_frame, text="Period(s):")
+        interval_label.grid(row=1, column=5, sticky="w", padx=(5, 5), pady=(5, 0))
+        self.create_tooltip(interval_label,
+            "Packet transmission period (seconds)\n"
+            "• System auto-calculates delay based on baudrate\n"
+            "• Actual delay = Period - TX Time\n"
+            "• If Period < TX Time, sends at max rate")
+        
         widgets['interval_var'] = tk.StringVar(value="1.0")
         widgets['interval_entry'] = ttk.Entry(port_frame, textvariable=widgets['interval_var'], width=6)
         widgets['interval_entry'].grid(row=1, column=6, sticky="w", pady=(5, 0))
@@ -656,8 +865,440 @@ class MultiPortCommMonitor:
         )
         widgets['sample_btn'].grid(row=2, column=6, sticky="ew", pady=(5, 0))
         
+        # Row 3: Sample Packet Timing Controls
+        timing_label = ttk.Label(port_frame, text="TX Timing:")
+        timing_label.grid(row=3, column=0, sticky="w", padx=(0, 5), pady=(5, 0))
+        
+        # Data Rate input (bps) for sample packets
+        rate_input_label = ttk.Label(port_frame, text="Rate(bps):")
+        rate_input_label.grid(row=3, column=1, sticky="e", padx=(0, 5), pady=(5, 0))
+        widgets['data_rate_var'] = tk.StringVar(value="100000")
+        widgets['data_rate_entry'] = ttk.Entry(port_frame, textvariable=widgets['data_rate_var'], width=10)
+        widgets['data_rate_entry'].grid(row=3, column=2, sticky="w", padx=(0, 5), pady=(5, 0))
+        self.create_tooltip(rate_input_label,
+            "Desired data transmission rate (bits per second)\n"
+            "• System calculates required period based on packet size\n"
+            "• Example: 100000 = 100 kbps")
+        
+        # Calculate/Preview button
+        widgets['calc_timing_btn'] = ttk.Button(
+            port_frame,
+            text="🔄 Calc",
+            width=6,
+            command=lambda p=port_id: self.calculate_timing_preview(p)
+        )
+        widgets['calc_timing_btn'].grid(row=3, column=3, sticky="w", padx=(0, 5), pady=(5, 0))
+        
+        # Packet size display label
+        widgets['pkt_bytes_label'] = ttk.Label(port_frame, text="Pkt: -- B", foreground="blue")
+        widgets['pkt_bytes_label'].grid(row=3, column=4, sticky="w", padx=(5, 5), pady=(5, 0))
+        
+        # Period display label  
+        widgets['period_label'] = ttk.Label(port_frame, text="Period: --ms", foreground="green")
+        widgets['period_label'].grid(row=3, column=5, sticky="w", padx=(5, 5), pady=(5, 0))
+        
+        # Rate display label (Hz)
+        widgets['rate_label'] = ttk.Label(port_frame, text="Freq: -- Hz", foreground="purple")
+        widgets['rate_label'].grid(row=3, column=6, sticky="w", padx=(5, 5), pady=(5, 0))
+        
         self.port_widgets[port_id] = widgets
     
+    def setup_tx_packet_format_tab(self, parent):
+        """Setup TX packet format configuration tab for custom packet transmission."""
+        format_frame = ttk.Frame(parent, padding="10")
+        parent.add(format_frame, text="📦 TX Packet Format")
+        
+        # Store TX format widgets
+        self.tx_format_widgets = {}
+        
+        # Port selection
+        port_select_frame = ttk.LabelFrame(format_frame, text="Port Selection", padding="10")
+        port_select_frame.pack(fill="x", padx=5, pady=5)
+        
+        ttk.Label(port_select_frame, text="Select Port:").pack(side="left", padx=(0, 10))
+        self.tx_port_var = tk.StringVar(value="0")
+        port_combo = ttk.Combobox(
+            port_select_frame,
+            textvariable=self.tx_port_var,
+            values=["0 - Port 1", "1 - Port 2", "2 - Port 3", "3 - Port 4", "4 - Port 5", "5 - Port 6"],
+            state="readonly",
+            width=15
+        )
+        port_combo.pack(side="left", padx=(0, 10))
+        port_combo.bind("<<ComboboxSelected>>", self.on_tx_port_changed)
+        
+        # Apply to all ports checkbox
+        self.apply_all_ports_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            port_select_frame,
+            text="Apply to All Ports",
+            variable=self.apply_all_ports_var
+        ).pack(side="left", padx=(20, 0))
+        
+        # Preset Frame
+        preset_frame = ttk.LabelFrame(format_frame, text="Presets", padding="10")
+        preset_frame.pack(fill="x", padx=5, pady=5)
+        
+        ttk.Label(preset_frame, text="Quick Preset:").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.tx_preset_var = tk.StringVar(value="CCSDS")
+        preset_combo = ttk.Combobox(
+            preset_frame,
+            textvariable=self.tx_preset_var,
+            values=["CCSDS", "Simple (FF CH DATA)", "Raw Data Only", "Custom"],
+            state="readonly",
+            width=20
+        )
+        preset_combo.grid(row=0, column=1, padx=(0, 10))
+        
+        ttk.Button(
+            preset_frame,
+            text="Apply Preset",
+            command=self.apply_tx_preset
+        ).grid(row=0, column=2, padx=(0, 10))
+        
+        # Packet Structure Frame
+        struct_frame = ttk.LabelFrame(format_frame, text="Packet Structure", padding="10")
+        struct_frame.pack(fill="x", padx=5, pady=5)
+        
+        # Row 0: Use CCSDS Header
+        self.tx_use_ccsds_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Use CCSDS Primary Header (6 bytes)",
+            variable=self.tx_use_ccsds_var,
+            command=self.on_tx_ccsds_toggle
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=5)
+        
+        # Row 1: Marker bytes
+        self.tx_use_marker_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Use Marker",
+            variable=self.tx_use_marker_var
+        ).grid(row=1, column=0, sticky="w", pady=2)
+        
+        ttk.Label(struct_frame, text="Marker (hex):").grid(row=1, column=1, sticky="e", padx=5)
+        self.tx_marker_var = tk.StringVar(value="FF")
+        ttk.Entry(struct_frame, textvariable=self.tx_marker_var, width=15).grid(row=1, column=2, sticky="w")
+        
+        # Row 2: Channel ID
+        self.tx_use_ch_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Include Channel ID",
+            variable=self.tx_use_ch_var
+        ).grid(row=2, column=0, sticky="w", pady=2)
+        
+        ttk.Label(struct_frame, text="CH Size:").grid(row=2, column=1, sticky="e", padx=5)
+        self.tx_ch_size_var = tk.StringVar(value="1")
+        ttk.Combobox(
+            struct_frame,
+            textvariable=self.tx_ch_size_var,
+            values=["1", "2"],
+            state="readonly",
+            width=5
+        ).grid(row=2, column=2, sticky="w")
+        
+        ttk.Label(struct_frame, text="CH Base:").grid(row=2, column=3, sticky="e", padx=5)
+        self.tx_ch_base_var = tk.StringVar(value="1")
+        ttk.Entry(struct_frame, textvariable=self.tx_ch_base_var, width=5).grid(row=2, column=4, sticky="w")
+        
+        # Row 3: Length field
+        self.tx_use_len_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Include Length Field",
+            variable=self.tx_use_len_var
+        ).grid(row=3, column=0, sticky="w", pady=2)
+        
+        ttk.Label(struct_frame, text="Len Size:").grid(row=3, column=1, sticky="e", padx=5)
+        self.tx_len_size_var = tk.StringVar(value="2")
+        ttk.Combobox(
+            struct_frame,
+            textvariable=self.tx_len_size_var,
+            values=["1", "2", "4"],
+            state="readonly",
+            width=5
+        ).grid(row=3, column=2, sticky="w")
+        
+        self.tx_len_inc_hdr_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Length includes header",
+            variable=self.tx_len_inc_hdr_var
+        ).grid(row=3, column=3, columnspan=2, sticky="w")
+        
+        # Row 4: CRC
+        self.tx_use_crc_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            struct_frame,
+            text="Include CRC",
+            variable=self.tx_use_crc_var
+        ).grid(row=4, column=0, sticky="w", pady=2)
+        
+        ttk.Label(struct_frame, text="CRC Type:").grid(row=4, column=1, sticky="e", padx=5)
+        self.tx_crc_type_var = tk.StringVar(value="CRC16_CCITT")
+        ttk.Combobox(
+            struct_frame,
+            textvariable=self.tx_crc_type_var,
+            values=["CRC16_CCITT", "CRC8", "CRC32", "CHECKSUM"],
+            state="readonly",
+            width=15
+        ).grid(row=4, column=2, columnspan=2, sticky="w")
+        
+        # Payload Frame
+        payload_frame = ttk.LabelFrame(format_frame, text="Payload Configuration", padding="10")
+        payload_frame.pack(fill="x", padx=5, pady=5)
+        
+        # Waveform type
+        ttk.Label(payload_frame, text="Waveform:").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.tx_waveform_var = tk.StringVar(value="SINE")
+        ttk.Combobox(
+            payload_frame,
+            textvariable=self.tx_waveform_var,
+            values=["SINE", "TRIANGLE", "SAWTOOTH", "SQUARE"],
+            state="readonly",
+            width=12
+        ).grid(row=0, column=1, padx=(0, 20))
+        
+        # Sample count
+        ttk.Label(payload_frame, text="Samples:").grid(row=0, column=2, sticky="w", padx=(0, 10))
+        self.tx_samples_var = tk.StringVar(value="512")
+        ttk.Combobox(
+            payload_frame,
+            textvariable=self.tx_samples_var,
+            values=["64", "128", "256", "512", "1024", "2048"],
+            state="readonly",
+            width=10
+        ).grid(row=0, column=3, padx=(0, 20))
+        
+        # Max packet size
+        ttk.Label(payload_frame, text="Max Pkt Size:").grid(row=0, column=4, sticky="w", padx=(0, 10))
+        self.tx_max_pkt_var = tk.StringVar(value="256")
+        ttk.Combobox(
+            payload_frame,
+            textvariable=self.tx_max_pkt_var,
+            values=["64", "128", "256", "512", "1024"],
+            state="readonly",
+            width=10
+        ).grid(row=0, column=5)
+        
+        # Packet Preview Frame
+        preview_frame = ttk.LabelFrame(format_frame, text="Packet Preview", padding="10")
+        preview_frame.pack(fill="x", padx=5, pady=5)
+        
+        # Structure visualization
+        ttk.Label(preview_frame, text="Structure:").grid(row=0, column=0, sticky="w")
+        self.tx_struct_preview = ttk.Label(preview_frame, text="[CCSDS Hdr (6B)] [Data] [CRC (2B)]", font=("Consolas", 10))
+        self.tx_struct_preview.grid(row=0, column=1, sticky="w", padx=10)
+        
+        # Sample packet hex
+        ttk.Label(preview_frame, text="Sample (first 32 bytes):").grid(row=1, column=0, sticky="w", pady=(5, 0))
+        self.tx_sample_hex = ttk.Label(preview_frame, text="", font=("Consolas", 9))
+        self.tx_sample_hex.grid(row=1, column=1, sticky="w", padx=10, pady=(5, 0))
+        
+        ttk.Button(
+            preview_frame,
+            text="Generate Preview",
+            command=self.update_tx_preview
+        ).grid(row=0, column=2, rowspan=2, padx=20)
+        
+        # Apply button
+        button_frame = ttk.Frame(format_frame)
+        button_frame.pack(fill="x", padx=5, pady=10)
+        
+        ttk.Button(
+            button_frame,
+            text="Apply Configuration",
+            command=self.apply_tx_config
+        ).pack(side="right", padx=5)
+        
+        ttk.Button(
+            button_frame,
+            text="Reset to Default",
+            command=self.reset_tx_config
+        ).pack(side="right", padx=5)
+        
+        # Initialize preview
+        self.update_tx_struct_preview()
+    
+    def on_tx_port_changed(self, event=None):
+        """Handle TX port selection change."""
+        port_idx = int(self.tx_port_var.get().split(" ")[0])
+        config = self.tx_packet_configs[port_idx]
+        
+        # Load config values to UI
+        self.tx_use_ccsds_var.set(config.use_ccsds_header)
+        self.tx_use_marker_var.set(config.use_marker)
+        self.tx_marker_var.set(config.marker_bytes)
+        self.tx_use_ch_var.set(config.use_channel_id)
+        self.tx_ch_size_var.set(str(config.channel_id_size))
+        self.tx_ch_base_var.set(str(config.channel_id_base))
+        self.tx_use_len_var.set(config.use_length_field)
+        self.tx_len_size_var.set(str(config.length_field_size))
+        self.tx_len_inc_hdr_var.set(config.length_includes_header)
+        self.tx_use_crc_var.set(config.use_crc)
+        self.tx_crc_type_var.set(config.crc_type)
+        self.tx_waveform_var.set(config.waveform_type)
+        self.tx_samples_var.set(str(config.num_samples))
+        self.tx_max_pkt_var.set(str(config.max_packet_size))
+        self.tx_preset_var.set(config.preset_name)
+        
+        self.update_tx_struct_preview()
+    
+    def on_tx_ccsds_toggle(self):
+        """Handle CCSDS header toggle."""
+        self.update_tx_struct_preview()
+    
+    def apply_tx_preset(self):
+        """Apply selected preset to TX configuration."""
+        preset = self.tx_preset_var.get()
+        
+        if preset == "CCSDS":
+            self.tx_use_ccsds_var.set(True)
+            self.tx_use_marker_var.set(False)
+            self.tx_use_ch_var.set(False)
+            self.tx_use_len_var.set(False)
+            self.tx_use_crc_var.set(True)
+            self.tx_crc_type_var.set("CRC16_CCITT")
+        elif preset == "Simple (FF CH DATA)":
+            self.tx_use_ccsds_var.set(False)
+            self.tx_use_marker_var.set(True)
+            self.tx_marker_var.set("FF")
+            self.tx_use_ch_var.set(True)
+            self.tx_ch_size_var.set("1")
+            self.tx_use_len_var.set(False)
+            self.tx_use_crc_var.set(False)
+        elif preset == "Raw Data Only":
+            self.tx_use_ccsds_var.set(False)
+            self.tx_use_marker_var.set(False)
+            self.tx_use_ch_var.set(False)
+            self.tx_use_len_var.set(False)
+            self.tx_use_crc_var.set(False)
+        # Custom - don't change anything
+        
+        self.update_tx_struct_preview()
+    
+    def update_tx_struct_preview(self):
+        """Update packet structure preview."""
+        parts = []
+        
+        if self.tx_use_ccsds_var.get():
+            parts.append("[CCSDS Hdr (6B)]")
+        else:
+            if self.tx_use_marker_var.get():
+                marker = self.tx_marker_var.get().replace(' ', '')
+                marker_len = len(marker) // 2 if marker else 1
+                parts.append(f"[Marker ({marker_len}B)]")
+            if self.tx_use_ch_var.get():
+                ch_size = int(self.tx_ch_size_var.get())
+                parts.append(f"[CH ({ch_size}B)]")
+            if self.tx_use_len_var.get():
+                len_size = int(self.tx_len_size_var.get())
+                parts.append(f"[Len ({len_size}B)]")
+        
+        parts.append("[Data]")
+        
+        if self.tx_use_crc_var.get():
+            crc_type = self.tx_crc_type_var.get()
+            crc_sizes = {"CRC16_CCITT": 2, "CRC8": 1, "CRC32": 4, "CHECKSUM": 1}
+            crc_size = crc_sizes.get(crc_type, 2)
+            parts.append(f"[CRC ({crc_size}B)]")
+        
+        self.tx_struct_preview.config(text=" ".join(parts))
+    
+    def update_tx_preview(self):
+        """Generate and show sample packet preview."""
+        try:
+            # Build a sample packet
+            config = self._get_current_tx_config()
+            port_idx = int(self.tx_port_var.get().split(" ")[0])
+            
+            # Generate sample waveform (first 16 bytes only for preview)
+            waveform_map = {"SINE": WaveformType.SINE, "TRIANGLE": WaveformType.TRIANGLE,
+                           "SAWTOOTH": WaveformType.SAWTOOTH, "SQUARE": WaveformType.SQUARE}
+            waveform = waveform_map.get(config.waveform_type, WaveformType.SINE)
+            data_segment = DataSegment(waveform_type=waveform, num_samples=32)
+            sample_data = data_segment.to_bytes()[:16]
+            
+            if config.use_ccsds_header:
+                # Use CommandGenerator for CCSDS packet
+                cmd_gen = CommandGenerator(version=0, app_process_id=port_idx)
+                packets = cmd_gen.generate_packet(sample_data, max_packet_size=64)
+                if packets:
+                    preview_hex = packets[0][:32].hex().upper()
+                    preview_hex = ' '.join(preview_hex[i:i+2] for i in range(0, len(preview_hex), 2))
+                else:
+                    preview_hex = "No packet generated"
+            else:
+                # Build custom packet
+                packet = b''
+                if config.use_marker:
+                    packet += config.get_marker_bytes()
+                if config.use_channel_id:
+                    ch_id = config.channel_id_base + port_idx
+                    packet += ch_id.to_bytes(config.channel_id_size, 'big')
+                if config.use_length_field:
+                    # Calculate length
+                    header_len = len(packet) + config.length_field_size if config.length_includes_header else 0
+                    data_len = len(sample_data)
+                    crc_len = {True: {"CRC16_CCITT": 2, "CRC8": 1, "CRC32": 4, "CHECKSUM": 1}.get(config.crc_type, 0)}.get(config.use_crc, 0)
+                    total_len = header_len + data_len + crc_len
+                    packet += total_len.to_bytes(config.length_field_size, 'big')
+                
+                packet += sample_data
+                
+                if config.use_crc:
+                    packet += config.calculate_crc(packet)
+                
+                preview_hex = packet[:32].hex().upper()
+                preview_hex = ' '.join(preview_hex[i:i+2] for i in range(0, len(preview_hex), 2))
+            
+            self.tx_sample_hex.config(text=preview_hex)
+            
+        except Exception as e:
+            self.tx_sample_hex.config(text=f"Error: {str(e)}")
+    
+    def _get_current_tx_config(self) -> TxPacketFormatConfig:
+        """Get TxPacketFormatConfig from current UI values."""
+        return TxPacketFormatConfig(
+            preset_name=self.tx_preset_var.get(),
+            use_marker=self.tx_use_marker_var.get(),
+            marker_bytes=self.tx_marker_var.get(),
+            use_channel_id=self.tx_use_ch_var.get(),
+            channel_id_size=int(self.tx_ch_size_var.get()),
+            channel_id_base=int(self.tx_ch_base_var.get()),
+            use_length_field=self.tx_use_len_var.get(),
+            length_field_size=int(self.tx_len_size_var.get()),
+            length_includes_header=self.tx_len_inc_hdr_var.get(),
+            use_crc=self.tx_use_crc_var.get(),
+            crc_type=self.tx_crc_type_var.get(),
+            use_ccsds_header=self.tx_use_ccsds_var.get(),
+            waveform_type=self.tx_waveform_var.get(),
+            num_samples=int(self.tx_samples_var.get()),
+            max_packet_size=int(self.tx_max_pkt_var.get())
+        )
+    
+    def apply_tx_config(self):
+        """Apply TX configuration to selected port(s)."""
+        config = self._get_current_tx_config()
+        
+        if self.apply_all_ports_var.get():
+            for i in range(6):
+                self.tx_packet_configs[i] = TxPacketFormatConfig(**{**asdict(config)})
+            messagebox.showinfo("Success", "TX configuration applied to all ports")
+        else:
+            port_idx = int(self.tx_port_var.get().split(" ")[0])
+            self.tx_packet_configs[port_idx] = config
+            messagebox.showinfo("Success", f"TX configuration applied to Port {port_idx + 1}")
+    
+    def reset_tx_config(self):
+        """Reset TX configuration to default."""
+        port_idx = int(self.tx_port_var.get().split(" ")[0])
+        self.tx_packet_configs[port_idx] = TxPacketFormatConfig()
+        self.on_tx_port_changed()
+        messagebox.showinfo("Reset", f"Port {port_idx + 1} TX configuration reset to default")
+
     def setup_status_tab(self, parent):
         """Setup status monitoring tab with 6 port status displays."""
         status_frame = ttk.Frame(parent, padding="10")
@@ -1029,7 +1670,7 @@ class MultiPortCommMonitor:
             self.stop_auto_test(port_id)
     
     def start_auto_test(self, port_id):
-        """Start automatic test for specified port."""
+        """Start automatic test for specified port with baud rate-aware delay calculation."""
         def auto_send():
             widgets = self.port_widgets[port_id]
             manager = self.port_managers[port_id]
@@ -1038,9 +1679,13 @@ class MultiPortCommMonitor:
             # Check if command list is loaded
             use_command_list = port_id in self.command_lists
             
+            # Get baudrate for timing calculations
+            baudrate = manager.current_baudrate
+            first_iteration = True
+            
             while widgets['auto_test_var'].get() and manager.is_connected:
                 try:
-                    interval = float(widgets['interval_var'].get())
+                    user_interval = float(widgets['interval_var'].get())
                     
                     # Use command list if loaded, otherwise use manual command
                     if use_command_list:
@@ -1056,11 +1701,40 @@ class MultiPortCommMonitor:
                         
                         # Move to next command (circular)
                         cmd_data['current_index'] = (cmd_data['current_index'] + 1) % len(cmd_data['commands'])
+                        
+                        # Estimate packet size (command + sequence + newline)
+                        estimated_packet_size = len(command) + 10  # ~10 bytes for #seq\n overhead
                     else:
                         # Use manual command from entry
+                        command = widgets['cmd_var'].get()
                         self.send_test_packet(port_id)
+                        estimated_packet_size = len(command) + 10
                     
-                    time.sleep(interval)
+                    # Calculate transmission time and required delay
+                    transmission_time = PortManager.calculate_transmission_time(estimated_packet_size, baudrate)
+                    actual_delay, is_achievable, effective_interval = PortManager.calculate_required_delay(
+                        user_interval, transmission_time
+                    )
+                    
+                    # Log timing info on first iteration
+                    if first_iteration:
+                        effective_rate = 1.0 / effective_interval if effective_interval > 0 else 0
+                        timing_info = (
+                            f"{port_name}: Auto Test @ {baudrate} baud | "
+                            f"TX Time: {transmission_time*1000:.1f}ms | "
+                            f"Delay: {actual_delay*1000:.1f}ms | "
+                            f"Rate: {effective_rate:.2f} Hz"
+                        )
+                        self.log_message(timing_info, "info")
+                        
+                        if not is_achievable:
+                            self.log_message(
+                                f"⚠ {port_name}: Requested interval ({user_interval*1000:.0f}ms) < TX time. Sending at maximum rate.",
+                                "warning"
+                            )
+                        first_iteration = False
+                    
+                    time.sleep(actual_delay)
                 except ValueError:
                     self.log_message(f"{port_name}: Invalid interval value, stopping auto test", "error")
                     widgets['auto_test_var'].set(False)
@@ -1099,20 +1773,149 @@ class MultiPortCommMonitor:
             manager.sample_packet_running = False
             widgets['sample_btn'].configure(text="▶ Start Sample")
     
+    def calculate_timing_preview(self, port_id):
+        """Calculate and display timing preview based on current settings and TX config."""
+        widgets = self.port_widgets[port_id]
+        manager = self.port_managers[port_id]
+        
+        try:
+            # Get baudrate (serial line speed)
+            if manager.is_connected:
+                baudrate = manager.current_baudrate
+            else:
+                baudrate = int(widgets['baudrate_var'].get())
+            
+            # Get packet parameters from GUI
+            num_samples = int(widgets['samples_var'].get())
+            max_packet_size = int(widgets['pkt_size_var'].get())
+            
+            # Get desired data rate (bps) from user input
+            desired_data_rate = float(widgets['data_rate_var'].get())
+            
+            # Get TX config for this port to determine actual packet structure
+            tx_config = self.tx_packet_configs.get(port_id)
+            
+            # Calculate actual packet size based on TX config
+            total_data_bytes = num_samples * 2  # 16-bit samples
+            
+            if tx_config is None or tx_config.use_ccsds_header:
+                # CCSDS format: 6 bytes header + 2 bytes CRC per packet
+                num_packets = (total_data_bytes + max_packet_size - 1) // max_packet_size
+                overhead_per_packet = 8  # 6 header + 2 CRC
+                total_bytes = total_data_bytes + (num_packets * overhead_per_packet)
+                format_name = "CCSDS"
+            elif tx_config.preset_name == "Raw Data Only":
+                # Raw data only: no overhead
+                total_bytes = total_data_bytes
+                format_name = "Raw"
+            elif tx_config.preset_name == "Simple (FF CH DATA)":
+                # Simple format: marker + channel ID + data + CRC
+                overhead = 0
+                if tx_config.use_marker:
+                    overhead += len(tx_config.get_marker_bytes())
+                if tx_config.use_channel_id:
+                    overhead += tx_config.channel_id_size
+                if tx_config.use_length_field:
+                    overhead += tx_config.length_field_size
+                if tx_config.use_crc:
+                    crc_sizes = {"CRC16_CCITT": 2, "CRC8": 1, "CRC32": 4, "CHECKSUM": 1}
+                    overhead += crc_sizes.get(tx_config.crc_type, 0)
+                total_bytes = total_data_bytes + overhead
+                format_name = "Simple"
+            else:
+                # Custom format
+                overhead = 0
+                if tx_config.use_marker:
+                    overhead += len(tx_config.get_marker_bytes())
+                if tx_config.use_channel_id:
+                    overhead += tx_config.channel_id_size
+                if tx_config.use_length_field:
+                    overhead += tx_config.length_field_size
+                if tx_config.use_crc:
+                    crc_sizes = {"CRC16_CCITT": 2, "CRC8": 1, "CRC32": 4, "CHECKSUM": 1}
+                    overhead += crc_sizes.get(tx_config.crc_type, 0)
+                total_bytes = total_data_bytes + overhead
+                format_name = "Custom"
+            
+            # Calculate period from desired data rate
+            # desired_data_rate is in bits per second
+            # period = (total_bytes * 8 bits) / desired_data_rate
+            if desired_data_rate > 0:
+                calculated_period = (total_bytes * 8) / desired_data_rate
+            else:
+                calculated_period = 1.0
+            
+            # Calculate TX time at current baudrate
+            transmission_time = PortManager.calculate_transmission_time(total_bytes, baudrate)
+            
+            # Calculate actual delay needed
+            actual_delay, is_achievable, effective_interval = PortManager.calculate_required_delay(
+                calculated_period, transmission_time
+            )
+            effective_rate = 1.0 / effective_interval if effective_interval > 0 else 0
+            
+            # Update UI labels
+            widgets['pkt_bytes_label'].configure(text=f"Pkt: {total_bytes} B")
+            widgets['period_label'].configure(text=f"Period: {calculated_period*1000:.1f}ms")
+            widgets['rate_label'].configure(text=f"Freq: {effective_rate:.2f} Hz")
+            
+            # Check if achievable with current baudrate
+            if is_achievable:
+                widgets['pkt_bytes_label'].configure(foreground="blue")
+                widgets['period_label'].configure(foreground="green")
+                widgets['rate_label'].configure(foreground="purple")
+                self.log_message(
+                    f"Port {port_id + 1} [{format_name}]: {total_bytes} bytes @ {desired_data_rate/1000:.1f} kbps → "
+                    f"Period: {calculated_period*1000:.1f}ms, TX: {transmission_time*1000:.1f}ms, "
+                    f"Delay: {actual_delay*1000:.1f}ms",
+                    "info"
+                )
+            else:
+                widgets['pkt_bytes_label'].configure(foreground="red")
+                widgets['period_label'].configure(foreground="orange")
+                widgets['rate_label'].configure(foreground="red")
+                self.log_message(
+                    f"⚠ Port {port_id + 1}: Baudrate {baudrate} too slow! "
+                    f"TX time ({transmission_time*1000:.1f}ms) > Period ({calculated_period*1000:.1f}ms). "
+                    f"Max achievable: {1/transmission_time:.2f} Hz",
+                    "warning"
+                )
+            
+        except ValueError as e:
+            widgets['pkt_bytes_label'].configure(text="Pkt: Error", foreground="red")
+            widgets['period_label'].configure(text="Period: Error", foreground="red")
+            widgets['rate_label'].configure(text="Freq: Error", foreground="red")
+    
     def start_sample_packets(self, port_id):
-        """Start continuous sample packet sending."""
+        """Start continuous sample packet sending with data rate-aware delay calculation."""
         def sample_send_loop():
             widgets = self.port_widgets[port_id]
             manager = self.port_managers[port_id]
             port_name = "Master Device" if port_id == 6 else f"Port {port_id + 1}"
             
+            # Get TX config for this port (only for ports 0-5)
+            tx_config = self.tx_packet_configs.get(port_id) if port_id < 6 else None
+            
+            # Log initial timing info
+            baudrate = manager.current_baudrate
+            first_iteration = True
+            
             while manager.sample_packet_running and manager.is_connected:
                 try:
-                    # Get parameters from GUI
-                    waveform_str = widgets['waveform_var'].get()
-                    num_samples = int(widgets['samples_var'].get())
-                    max_packet_size = int(widgets['pkt_size_var'].get())
-                    interval = float(widgets['interval_var'].get())
+                    # Get parameters from GUI or TX config
+                    if tx_config and not tx_config.use_ccsds_header:
+                        # Use settings from TX Packet Format tab
+                        waveform_str = tx_config.waveform_type
+                        num_samples = tx_config.num_samples
+                        max_packet_size = tx_config.max_packet_size
+                    else:
+                        # Use settings from Port Config tab
+                        waveform_str = widgets['waveform_var'].get()
+                        num_samples = int(widgets['samples_var'].get())
+                        max_packet_size = int(widgets['pkt_size_var'].get())
+                    
+                    # Get desired data rate (bps) from TX Timing row
+                    desired_data_rate = float(widgets['data_rate_var'].get())
                     
                     # Convert waveform string to enum
                     waveform_map = {
@@ -1123,17 +1926,70 @@ class MultiPortCommMonitor:
                     }
                     waveform_type = waveform_map.get(waveform_str, WaveformType.SINE)
                     
-                    # Send sample packets
-                    num_packets = manager.send_sample_packets(waveform_type, num_samples, max_packet_size)
+                    # Send sample packets with TX config and get byte count
+                    num_packets, total_bytes = manager.send_sample_packets(waveform_type, num_samples, max_packet_size, tx_config)
                     
                     if num_packets > 0:
+                        # Calculate period from desired data rate
+                        # period = (total_bytes * 8 bits) / desired_data_rate
+                        if desired_data_rate > 0:
+                            calculated_period = (total_bytes * 8) / desired_data_rate
+                        else:
+                            calculated_period = 1.0
+                        
+                        # Calculate transmission time and required delay
+                        transmission_time = PortManager.calculate_transmission_time(total_bytes, baudrate)
+                        actual_delay, is_achievable, effective_interval = PortManager.calculate_required_delay(
+                            calculated_period, transmission_time
+                        )
+                        effective_rate = 1.0 / effective_interval if effective_interval > 0 else 0
+                        
+                        # Update UI timing labels
+                        widgets['pkt_bytes_label'].configure(text=f"Pkt: {total_bytes} B")
+                        widgets['period_label'].configure(text=f"Period: {calculated_period*1000:.1f}ms")
+                        widgets['rate_label'].configure(text=f"Freq: {effective_rate:.2f} Hz")
+                        
+                        # Set colors based on achievability
+                        if is_achievable:
+                            widgets['pkt_bytes_label'].configure(foreground="blue")
+                            widgets['period_label'].configure(foreground="green")
+                            widgets['rate_label'].configure(foreground="purple")
+                        else:
+                            widgets['pkt_bytes_label'].configure(foreground="red")
+                            widgets['period_label'].configure(foreground="orange")
+                            widgets['rate_label'].configure(foreground="red")
+                        
+                        format_info = "CCSDS" if (tx_config is None or tx_config.use_ccsds_header) else tx_config.preset_name
+                        
+                        # Log timing info on first iteration or if not achievable
+                        if first_iteration:
+                            timing_info = (
+                                f"{port_name}: {total_bytes} bytes @ {desired_data_rate/1000:.1f} kbps | "
+                                f"TX: {transmission_time*1000:.1f}ms | "
+                                f"Period: {calculated_period*1000:.1f}ms | "
+                                f"Delay: {actual_delay*1000:.1f}ms | "
+                                f"Freq: {effective_rate:.2f} Hz"
+                            )
+                            self.log_message(timing_info, "info")
+                            
+                            if not is_achievable:
+                                self.log_message(
+                                    f"⚠ {port_name}: Baudrate {baudrate} too slow! "
+                                    f"TX time ({transmission_time*1000:.1f}ms) > Period ({calculated_period*1000:.1f}ms)",
+                                    "warning"
+                                )
+                            first_iteration = False
+                        
                         self.log_message(
-                            f"{port_name}: Sent {num_packets} sample packet(s) [{waveform_str}, {num_samples} samples]",
+                            f"{port_name}: Sent {num_packets} packet(s), {total_bytes} bytes [{waveform_str}, {format_info}]",
                             "info"
                         )
-                    
-                    # Wait for interval
-                    time.sleep(interval)
+                        
+                        # Wait for calculated delay
+                        time.sleep(actual_delay)
+                    else:
+                        # No packets sent, wait a bit
+                        time.sleep(0.1)
                     
                 except ValueError as e:
                     self.log_message(f"{port_name}: Invalid parameter: {e}", "error")

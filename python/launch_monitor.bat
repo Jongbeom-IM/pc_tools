@@ -40,11 +40,5 @@ echo ============================================
 echo.
 
 REM Launch the GUI application
-python same70_gui_monitor.py
-
-REM Keep window open if there's an error
-if errorlevel 1 (
-    echo.
-    echo Application exited with error code %errorlevel%
-    pause
-)
+start "" pythonw same70_gui_monitor.py
+exit

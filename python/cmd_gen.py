@@ -61,16 +61,16 @@ class DataSegment:
         # List[int]를 bytes로 변환
         return bytes(data)
     
-    def _generate_sine_wave(self, amplitude: int = 127, offset: int = 128) -> List[int]:
+    def _generate_sine_wave(self, amplitude: int = 126, offset: int = 128) -> List[int]:
         table = []
         for i in range(self.num_samples):
             angle = (2 * math.pi * i) / self.num_samples
             value = int(offset + amplitude * math.sin(angle))
-            value = max(0, min(255, value))  # 0~255 범위 제한
+            value = max(0, min(254, value))  # 0~254 범위 제한
             table.append(value)
         return table
 
-    def _generate_triangle_wave(self, amplitude: int = 255) -> List[int]:
+    def _generate_triangle_wave(self, amplitude: int = 254) -> List[int]:
         table = []
         half = self.num_samples // 2
         for i in range(self.num_samples):
@@ -78,19 +78,19 @@ class DataSegment:
                 value = int((amplitude * i) / half)
             else:
                 value = int(amplitude - (amplitude * (i - half)) / half)
-            value = max(0, min(255, value))
+            value = max(0, min(254, value))
             table.append(value)
         return table
     
-    def _generate_sawtooth_wave(self, amplitude: int = 255) -> List[int]:
+    def _generate_sawtooth_wave(self, amplitude: int = 254) -> List[int]:
         table = []
         for i in range(self.num_samples):
             value = int((amplitude * i) / self.num_samples)
-            value = max(0, min(255, value))
+            value = max(0, min(254, value))
             table.append(value)
         return table
     
-    def _generate_square_wave(self, high_value: int = 255, low_value: int = 0) -> List[int]:
+    def _generate_square_wave(self, high_value: int = 254, low_value: int = 0) -> List[int]:
         table = []
         half = self.num_samples // 2
         for i in range(self.num_samples):
