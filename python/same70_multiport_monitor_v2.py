@@ -78,6 +78,7 @@ class PacketFormatConfig:
     use_port_id: bool = True
     port_id_offset: int = 1  # Byte offset from packet start
     port_id_length: int = 1  # Number of bytes for port ID
+    port_id_byte_order: str = "big"  # big or little for multi-byte channel IDs
     port_id_mask: int = 0xFF  # Mask to extract port ID
     port_id_base: int = 1  # Subtract this from port ID to get 0-based index
     
@@ -90,6 +91,7 @@ class PacketFormatConfig:
     use_length_field: bool = False  # Default: no length field (fixed size)
     length_offset: int = 4  # Byte offset for length field
     length_field_size: int = 2  # 1 or 2 bytes
+    length_byte_order: str = "big"  # big or little endianness
     length_includes_header: bool = False  # Does length include header?
     length_adjustment: int = 1  # Add this to length value (e.g., +1 for "length-1" format)
     
@@ -100,8 +102,10 @@ class PacketFormatConfig:
     use_crc: bool = False
     crc_length: int = 2  # CRC size in bytes
     
-    # Total header size (before payload)
-    header_size: int = 2  # FF + Channel ID = 2 bytes
+    # Payload start offset from packet start (formerly header size)
+    payload_offset: int = 2
+    # Backward compatibility field used by existing UI text/presets.
+    header_size: int = 2
     
     def get_total_packet_size(self, length_value: int = None) -> int:
         """Calculate total packet size from length field value."""
@@ -109,7 +113,8 @@ class PacketFormatConfig:
             payload_size = length_value + self.length_adjustment
         else:
             payload_size = self.fixed_payload_size
-        total = self.header_size + payload_size
+        header_bytes = max(self.payload_offset, self.header_size)
+        total = header_bytes + payload_size
         if self.use_crc:
             total += self.crc_length
         return total
@@ -119,14 +124,14 @@ class PacketFormatConfig:
 class PortData:
     """Data container for each slave port."""
     port_id: int
-    waveform_buffer: deque = field(default_factory=lambda: deque(maxlen=1024))
+    waveform_buffer: deque = field(default_factory=lambda: deque(maxlen=2000))
     packet_count: int = 0
     last_update_time: float = 0.0
     is_active: bool = False
     
     def __post_init__(self):
         if not isinstance(self.waveform_buffer, deque):
-            self.waveform_buffer = deque(maxlen=1024)
+            self.waveform_buffer = deque(maxlen=2000)
 
 
 # Channel ID to name mapping
@@ -152,6 +157,9 @@ class MasterDataReceiver:
         
         # Packet format configuration
         self.packet_config = PacketFormatConfig()
+        # Optional explicit raw-channel-ID -> port-index mapping.
+        # If empty, parser falls back to mask/base conversion.
+        self.channel_id_map: Dict[int, int] = {}
         
         # Per-port data containers (7 channels)
         self.num_ports = num_ports
@@ -260,32 +268,61 @@ class MasterDataReceiver:
         for i in range(start_pos, len(buffer) - len(marker) + 1):
             if buffer[i:i+len(marker)] == marker:
                 if cfg.use_port_id:
-                    pid_pos = i + cfg.port_id_offset
-                    if pid_pos >= len(buffer): return -1
-                    port_id = (buffer[pid_pos] & cfg.port_id_mask) - cfg.port_id_base
+                    raw_port_id = self._extract_raw_port_id(buffer, i)
+                    if raw_port_id is None:
+                        return -1
+                    port_id = self._map_raw_port_id(raw_port_id)
                     if not (0 <= port_id < self.num_ports): continue
                 return i
         return -1
+
+    def _read_uint(self, buffer, offset: int, size: int, byte_order: str) -> Optional[int]:
+        """Read an unsigned integer from a byte buffer."""
+        if size <= 0:
+            return None
+        end = offset + size
+        if offset < 0 or end > len(buffer):
+            return None
+        data = bytes(buffer[offset:end])
+        if byte_order not in ("big", "little"):
+            byte_order = "big"
+        return int.from_bytes(data, byteorder=byte_order, signed=False)
     
     def _parse_packet_length(self, buffer, start_idx) -> Optional[int]:
         """Parse packet length from header. Returns total packet size or None."""
         cfg = self.packet_config
         if not cfg.use_length_field:
-            return cfg.header_size + cfg.fixed_payload_size + (cfg.crc_length if cfg.use_crc else 0)
+            header_bytes = max(cfg.payload_offset, cfg.header_size)
+            return header_bytes + cfg.fixed_payload_size + (cfg.crc_length if cfg.use_crc else 0)
         
         pos = start_idx + cfg.length_offset
-        if len(buffer) < pos + cfg.length_field_size: return None
+        length_value = self._read_uint(buffer, pos, cfg.length_field_size, cfg.length_byte_order)
+        if length_value is None:
+            return None
         
-        length_value = buffer[pos] if cfg.length_field_size == 1 else (buffer[pos] << 8) | buffer[pos + 1]
         return cfg.get_total_packet_size(length_value)
+
+    def _extract_raw_port_id(self, buffer, start_idx) -> Optional[int]:
+        """Extract raw channel ID value from configured field."""
+        cfg = self.packet_config
+        if not cfg.use_port_id:
+            return 0
+        pos = start_idx + cfg.port_id_offset
+        return self._read_uint(buffer, pos, cfg.port_id_length, cfg.port_id_byte_order)
+
+    def _map_raw_port_id(self, raw_port_id: int) -> int:
+        """Map raw channel ID to graph/channel index."""
+        cfg = self.packet_config
+        if self.channel_id_map:
+            return self.channel_id_map.get(raw_port_id, -1)
+        return (raw_port_id & cfg.port_id_mask) - cfg.port_id_base
     
     def _extract_port_id(self, buffer, start_idx) -> int:
         """Extract slave port ID from packet header."""
-        cfg = self.packet_config
-        if not cfg.use_port_id: return 0
-        pos = start_idx + cfg.port_id_offset
-        if len(buffer) < pos + cfg.port_id_length: return -1
-        return (buffer[pos] & cfg.port_id_mask) - cfg.port_id_base
+        raw_port_id = self._extract_raw_port_id(buffer, start_idx)
+        if raw_port_id is None:
+            return -1
+        return self._map_raw_port_id(raw_port_id)
     
     def _process_rx_buffer(self):
         """Process RX buffer and extract complete packets."""
@@ -326,14 +363,20 @@ class MasterDataReceiver:
             self.rx_buffer = self.rx_buffer[expected_length:]
             
             # Parse port ID and data
+            raw_port_id = self._extract_raw_port_id(complete_packet, 0)
             port_id = self._extract_port_id(complete_packet, 0)
             
             if 0 <= port_id < self.num_ports:
                 # Extract payload data based on config
                 # Header is skipped, CRC (if any) is trimmed from end
-                payload_start = cfg.header_size
+                payload_start = max(cfg.payload_offset, cfg.header_size)
                 crc_trim = cfg.crc_length if cfg.use_crc else 0
                 payload_end = expected_length - crc_trim
+                if payload_end < payload_start:
+                    if self.debug_mode:
+                        self.log_queue.put((time.time(),
+                            f"[DEBUG] Invalid payload bounds: start={payload_start}, end={payload_end}", "warning"))
+                    continue
                 payload = complete_packet[payload_start:payload_end]
                 
                 # Queue data for main thread processing (only actual data bytes)
@@ -377,7 +420,7 @@ class MasterDataReceiver:
             else:
                 if self.debug_mode:
                     self.log_queue.put((time.time(), 
-                        f"[DEBUG] Invalid port ID: {port_id} (raw: {port_id + cfg.port_id_base})", "warning"))
+                        f"[DEBUG] Invalid port mapping: raw_id={raw_port_id}, mapped={port_id}", "warning"))
 
 
 class MultiPortVisualMonitor:
@@ -410,6 +453,14 @@ class MultiPortVisualMonitor:
         # Default: Graph 0->CH0, Graph 1->CH1, etc.
         self.graph_channel_mapping = {i: i for i in range(6)}
         self.graph_channel_vars = {}  # StringVar for each graph's channel selector
+        self.graph_channel_combos = {}  # Combobox widget for each graph selector
+        self.graph_xlimit_vars = {}
+        self.graph_ylimit_vars = {}
+        self.graph_axis_limits = {
+            i: {"x": 2000, "y": 256} for i in range(6)
+        }
+        self.available_channels = ["None"]
+        self.channel_label_to_id = {}
 
         # ASCII mode line buffer (accumulates until \r\n)
         self.ascii_line_buffer = bytearray()
@@ -418,7 +469,7 @@ class MultiPortVisualMonitor:
         self.last_display_mode = None  # Track display mode changes
         self.last_ylims = {}  # Track y-axis limits per graph
         self.update_counter = 0  # For throttling updates
-        self.max_display_points = 500  # Max points to display (downsampling) - lower = faster
+        self.max_display_points = 2000  # Max points to display (downsampling) - lower = faster
         self.needs_full_redraw = True  # Flag for full canvas redraw
         self.backgrounds = {}  # Cached backgrounds for blitting
         self.last_data_hash = {}  # Track data changes to skip unnecessary updates
@@ -491,9 +542,9 @@ class MultiPortVisualMonitor:
         
         # X-axis scale control (buffer size)
         ttk.Label(control_frame, text="X Scale:").pack(side=tk.LEFT, padx=(20, 5))
-        self.buffer_size_var = tk.StringVar(value="2048")
+        self.buffer_size_var = tk.StringVar(value="2000")
         buffer_combo = ttk.Combobox(control_frame, textvariable=self.buffer_size_var,
-                                    values=["256", "512", "1024", "2048", "4096", "8192", "16384", "32768"], width=8)
+                        values=["256", "512", "1024", "2000", "2048", "4096", "8192", "16384", "32768"], width=8)
         buffer_combo.pack(side=tk.LEFT)
         buffer_combo.bind("<<ComboboxSelected>>", self.on_buffer_size_change)
         buffer_combo.bind("<Return>", self.on_buffer_size_change)
@@ -511,9 +562,6 @@ class MultiPortVisualMonitor:
         channel_selector_frame = ttk.Frame(visual_frame)
         channel_selector_frame.pack(fill=tk.X, pady=(0, 2))
         
-        # Available channels for selection
-        self.available_channels = ["None"] + [f"CH{i}" for i in range(7)]
-        
         # Create 2x3 channel selectors
         for row in range(2):
             row_frame = ttk.Frame(channel_selector_frame)
@@ -525,13 +573,35 @@ class MultiPortVisualMonitor:
                 
                 ttk.Label(cell_frame, text=f"Graph {graph_idx}:", font=("Arial", 8)).pack(side=tk.LEFT)
                 
-                ch_var = tk.StringVar(value=f"CH{graph_idx}")
+                ch_var = tk.StringVar(value="None")
                 self.graph_channel_vars[graph_idx] = ch_var
                 
                 ch_combo = ttk.Combobox(cell_frame, textvariable=ch_var,
-                                        values=self.available_channels, width=6, state="readonly")
+                            values=self.available_channels, width=28, state="readonly")
                 ch_combo.pack(side=tk.LEFT, padx=2)
+                self.graph_channel_combos[graph_idx] = ch_combo
                 ch_combo.bind("<<ComboboxSelected>>", lambda e, idx=graph_idx: self.on_channel_mapping_change(idx))
+
+                axis_frame = ttk.Frame(cell_frame)
+                axis_frame.pack(side=tk.LEFT, padx=(6, 0))
+
+                ttk.Label(axis_frame, text="X", font=("Arial", 7)).pack(side=tk.LEFT)
+                x_var = tk.StringVar(value=str(self.graph_axis_limits[graph_idx]["x"]))
+                self.graph_xlimit_vars[graph_idx] = x_var
+                x_entry = ttk.Entry(axis_frame, textvariable=x_var, width=6)
+                x_entry.pack(side=tk.LEFT, padx=(1, 4))
+                x_entry.bind("<Return>", lambda e, idx=graph_idx: self.on_graph_axis_limit_change(idx))
+                x_entry.bind("<FocusOut>", lambda e, idx=graph_idx: self.on_graph_axis_limit_change(idx))
+
+                ttk.Label(axis_frame, text="Y", font=("Arial", 7)).pack(side=tk.LEFT)
+                y_var = tk.StringVar(value=str(self.graph_axis_limits[graph_idx]["y"]))
+                self.graph_ylimit_vars[graph_idx] = y_var
+                y_entry = ttk.Entry(axis_frame, textvariable=y_var, width=6)
+                y_entry.pack(side=tk.LEFT, padx=(1, 0))
+                y_entry.bind("<Return>", lambda e, idx=graph_idx: self.on_graph_axis_limit_change(idx))
+                y_entry.bind("<FocusOut>", lambda e, idx=graph_idx: self.on_graph_axis_limit_change(idx))
+
+            self.refresh_channel_selectors()
         
         # Create matplotlib figure with 2x3 subplot grid (optimized settings)
         self.fig = Figure(figsize=(12, 6), dpi=72)  # Lower DPI and smaller size for performance
@@ -549,8 +619,8 @@ class MultiPortVisualMonitor:
                         color=self.port_colors[ch_id % len(self.port_colors)])
             ax.set_xlabel('Sample Index', fontsize=8)
             ax.set_ylabel('Value', fontsize=8)
-            ax.set_xlim(0, 2048)
-            ax.set_ylim(0, 256)
+            ax.set_xlim(0, self.graph_axis_limits[i]["x"])
+            ax.set_ylim(0, self.graph_axis_limits[i]["y"])
             ax.grid(True, alpha=0.3)
             ax.set_facecolor('#fafafa')
             
@@ -580,6 +650,51 @@ class MultiPortVisualMonitor:
                             font=("Consolas", 9), foreground=self.port_colors[i])
             label.pack()
             self.port_status_labels[i] = label
+
+    def _build_channel_selector_data(self):
+        """Build selector labels from current channel names and explicit ID map."""
+        labels = ["None"]
+        label_to_id = {}
+
+        inverse_id_map = {}
+        for raw_id, ch_id in self.master_receiver.channel_id_map.items():
+            if ch_id not in inverse_id_map:
+                inverse_id_map[ch_id] = raw_id
+
+        for ch_id in range(self.master_receiver.num_ports):
+            ch_name = CHANNEL_NAMES.get(ch_id, f"CH{ch_id}")
+            raw_id = inverse_id_map.get(ch_id)
+            if raw_id is None:
+                label = f"{ch_name} [CH{ch_id}]"
+            else:
+                label = f"{ch_name} [ID=0x{raw_id:02X}]"
+            labels.append(label)
+            label_to_id[label] = ch_id
+
+        return labels, label_to_id
+
+    def refresh_channel_selectors(self):
+        """Refresh channel selector choices and keep current mappings when possible."""
+        self.available_channels, self.channel_label_to_id = self._build_channel_selector_data()
+
+        for graph_idx, ch_var in self.graph_channel_vars.items():
+            combo = self.graph_channel_combos.get(graph_idx)
+            if combo:
+                combo.configure(values=self.available_channels)
+
+            mapped_ch = self.graph_channel_mapping.get(graph_idx, -1)
+            if mapped_ch < 0 or mapped_ch >= self.master_receiver.num_ports:
+                self.graph_channel_mapping[graph_idx] = -1
+                ch_var.set("None")
+                continue
+
+            mapped_label = None
+            for label, ch_id in self.channel_label_to_id.items():
+                if ch_id == mapped_ch:
+                    mapped_label = label
+                    break
+
+            ch_var.set(mapped_label if mapped_label else "None")
     
     def setup_connection_tab(self, parent):
         """Setup connection configuration tab."""
@@ -641,23 +756,15 @@ class MultiPortVisualMonitor:
         info_text = """
 Data Flow: Master Device → PC (via UART)
 
-Packet Structure:
-┌──────────────────────────────────────────────────────────────┐
-│ Byte 0 │ Byte 1    │ Bytes 2-3     │ Bytes 4-5 │ Payload │ CRC │
-│  0x30  │ Port ID   │ Seg/Seq/MsgID │ Length    │ Data... │ 2B  │
-│        │ (0x00~05) │               │           │         │     │
-└──────────────────────────────────────────────────────────────┘
+Packet parser is fully configurable in the Packet Format tab:
+    • Start marker: on/off, multi-byte value
+    • Channel ID field: offset, size (1~4B), endianness, mask, base value
+    • Length field: on/off, offset, size (1~4B), endianness, adjustment
+    • Payload start: absolute byte offset
+    • CRC/Checksum: on/off, trailing size
 
-Port ID Mapping:
-  • 0x00 → Port 0 (Top-Left Graph)
-  • 0x01 → Port 1 (Top-Center Graph)  
-  • 0x02 → Port 2 (Top-Right Graph)
-  • 0x03 → Port 3 (Bottom-Left Graph)
-  • 0x04 → Port 4 (Bottom-Center Graph)
-  • 0x05 → Port 5 (Bottom-Right Graph)
-
-The Monitor automatically parses incoming packets and routes 
-data to the corresponding graph based on the Port ID header.
+Use Presets for quick setup, then fine-tune offsets/field sizes
+to match your exact binary protocol.
         """
         
         info_label = ttk.Label(info_frame, text=info_text, font=("Consolas", 9), 
@@ -708,6 +815,13 @@ data to the corresponding graph based on the Port ID header.
         names_entry = ttk.Entry(channel_frame, textvariable=self.format_vars['channel_names'], width=50)
         names_entry.grid(row=1, column=1, sticky="w", padx=5)
         ToolTip(names_entry, "Comma-separated channel names for display")
+
+        # Channel ID mapping (explicit raw ID per channel)
+        ttk.Label(channel_frame, text="Channel Raw IDs (hex, comma-separated):").grid(row=2, column=0, sticky="w", pady=2)
+        self.format_vars['channel_ids'] = tk.StringVar(value="01,02,03,04,05,06,07")
+        ids_entry = ttk.Entry(channel_frame, textvariable=self.format_vars['channel_ids'], width=50)
+        ids_entry.grid(row=2, column=1, sticky="w", padx=5)
+        ToolTip(ids_entry, "Example: 01,02,03...  CH0->0x01, CH1->0x02. Empty means use mask/base rule.")
         
         # ========== Start Marker Configuration ==========
         marker_frame = ttk.LabelFrame(scrollable_frame, text="🏁 Start Marker", padding="10")
@@ -741,19 +855,31 @@ data to the corresponding graph based on the Port ID header.
         self.format_vars['port_id_offset'] = tk.StringVar(value="1")
         ttk.Entry(port_frame, textvariable=self.format_vars['port_id_offset'], 
                  width=6).grid(row=1, column=1, sticky="w", padx=5)
+
+        # Port ID length
+        ttk.Label(port_frame, text="Field Size (bytes):").grid(row=2, column=0, sticky="w", pady=2)
+        self.format_vars['port_id_length'] = tk.StringVar(value="1")
+        ttk.Combobox(port_frame, textvariable=self.format_vars['port_id_length'],
+                 values=["1", "2", "3", "4"], width=4, state="readonly").grid(row=2, column=1, sticky="w", padx=5)
+
+        # Port ID byte order
+        ttk.Label(port_frame, text="Byte Order:").grid(row=3, column=0, sticky="w", pady=2)
+        self.format_vars['port_id_byte_order'] = tk.StringVar(value="big")
+        ttk.Combobox(port_frame, textvariable=self.format_vars['port_id_byte_order'],
+                 values=["big", "little"], width=8, state="readonly").grid(row=3, column=1, sticky="w", padx=5)
         
         # Port ID mask
-        ttk.Label(port_frame, text="Mask (hex):").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(port_frame, text="Mask (hex):").grid(row=4, column=0, sticky="w", pady=2)
         self.format_vars['port_id_mask'] = tk.StringVar(value="FF")
         mask_entry = ttk.Entry(port_frame, textvariable=self.format_vars['port_id_mask'], width=6)
-        mask_entry.grid(row=2, column=1, sticky="w", padx=5)
+        mask_entry.grid(row=4, column=1, sticky="w", padx=5)
         ToolTip(mask_entry, "Bit mask to extract channel ID (e.g., FF for full byte, 0F for lower 4 bits)")
         
         # Port ID base value (for conversion to 0-based index)
-        ttk.Label(port_frame, text="ID Start Value:").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Label(port_frame, text="ID Start Value:").grid(row=5, column=0, sticky="w", pady=2)
         self.format_vars['port_id_base'] = tk.StringVar(value="1")
         base_entry = ttk.Entry(port_frame, textvariable=self.format_vars['port_id_base'], width=6)
-        base_entry.grid(row=3, column=1, sticky="w", padx=5)
+        base_entry.grid(row=5, column=1, sticky="w", padx=5)
         ToolTip(base_entry, "First channel ID value (e.g., 1 if channels are 1-7, 0 if channels are 0-6)")
         
         # ========== Sequence/Message ID Configuration ==========
@@ -798,7 +924,7 @@ data to the corresponding graph based on the Port ID header.
         ttk.Label(length_frame, text="Length Field Size:").grid(row=2, column=0, sticky="w", pady=2)
         self.format_vars['length_field_size'] = tk.StringVar(value="2")
         size_combo = ttk.Combobox(length_frame, textvariable=self.format_vars['length_field_size'],
-                                  values=["1", "2"], width=4, state="readonly")
+                                  values=["1", "2", "3", "4"], width=4, state="readonly")
         size_combo.grid(row=2, column=1, sticky="w", padx=5)
         
         # Length adjustment
@@ -838,14 +964,14 @@ data to the corresponding graph based on the Port ID header.
                     values=["1", "2", "4"], width=4, state="readonly").grid(row=1, column=1, sticky="w", padx=5)
         
         # ========== Header Size ==========
-        header_frame = ttk.LabelFrame(scrollable_frame, text="📐 Total Header Size", padding="10")
+        header_frame = ttk.LabelFrame(scrollable_frame, text="📐 Payload Start Offset", padding="10")
         header_frame.pack(fill=tk.X, pady=5, padx=5)
         
-        ttk.Label(header_frame, text="Header Size (bytes before payload):").grid(row=0, column=0, sticky="w", pady=2)
-        self.format_vars['header_size'] = tk.StringVar(value="2")
-        header_entry = ttk.Entry(header_frame, textvariable=self.format_vars['header_size'], width=6)
+        ttk.Label(header_frame, text="Payload Offset (bytes from packet start):").grid(row=0, column=0, sticky="w", pady=2)
+        self.format_vars['payload_offset'] = tk.StringVar(value="2")
+        header_entry = ttk.Entry(header_frame, textvariable=self.format_vars['payload_offset'], width=6)
         header_entry.grid(row=0, column=1, sticky="w", padx=5)
-        ToolTip(header_entry, "Total bytes before payload starts (e.g., FF + CH_ID = 2 bytes)")
+        ToolTip(header_entry, "Absolute payload start offset from packet start (fully custom header layout)")
         
         # ========== Preset Configurations ==========
         preset_frame = ttk.LabelFrame(scrollable_frame, text="📋 Preset Configurations", padding="10")
@@ -913,30 +1039,46 @@ data to the corresponding graph based on the Port ID header.
     def preset_simple(self):
         self._apply_preset({
             'num_channels': "7", 'channel_names': "USART0,USART2,UART0,UART1,UART2,UART3,UART4",
+            'channel_ids': "01,02,03,04,05,06,07",
             'use_start_marker': True, 'start_marker': "FF", 'use_port_id': True,
-            'port_id_offset': "1", 'port_id_mask': "FF", 'port_id_base': "1",
+            'port_id_offset': "1", 'port_id_length': "1", 'port_id_byte_order': "big", 'port_id_mask': "FF", 'port_id_base': "1",
             'use_seq_msg_id': False, 'use_length_field': False, 'fixed_payload_size': "1",
-            'use_crc': False, 'header_size': "2"
+            'use_crc': False, 'payload_offset': "2"
         }, "Simple FF CH DATA")
     
     def preset_ccsds(self):
         self._apply_preset({
             'num_channels': "6", 'channel_names': "Port0,Port1,Port2,Port3,Port4,Port5",
+            'channel_ids': "00,01,02,03,04,05",
             'use_start_marker': True, 'start_marker': "30", 'use_port_id': True,
-            'port_id_offset': "1", 'port_id_mask': "0F", 'port_id_base': "0",
+            'port_id_offset': "1", 'port_id_length': "1", 'port_id_byte_order': "big", 'port_id_mask': "0F", 'port_id_base': "0",
             'use_seq_msg_id': True, 'seq_msg_id_offset': "2", 'seq_msg_id_length': "2",
             'use_length_field': True, 'length_offset': "4", 'length_field_size': "2",
-            'length_adjustment': "1", 'use_crc': True, 'crc_length': "2", 'header_size': "6"
+            'length_adjustment': "1", 'length_byte_order': "big", 'use_crc': True, 'crc_length': "2", 'payload_offset': "6"
         }, "CCSDS-like")
     
     def preset_fixed64(self):
         self._apply_preset({
             'num_channels': "4", 'channel_names': "CH0,CH1,CH2,CH3",
+            'channel_ids': "00,01,02,03",
             'use_start_marker': True, 'start_marker': "AA", 'use_port_id': True,
-            'port_id_offset': "1", 'port_id_mask': "FF", 'port_id_base': "0",
+            'port_id_offset': "1", 'port_id_length': "1", 'port_id_byte_order': "big", 'port_id_mask': "FF", 'port_id_base': "0",
             'use_seq_msg_id': False, 'use_length_field': False, 'fixed_payload_size': "64",
-            'use_crc': False, 'header_size': "2"
+            'use_crc': False, 'payload_offset': "2"
         }, "Fixed 64B")
+
+    def _parse_channel_id_mapping(self, mapping_text: str, num_channels: int) -> Dict[int, int]:
+        """Parse channel ID mapping text into {raw_id: channel_index}."""
+        mapping_text = mapping_text.strip()
+        if not mapping_text:
+            return {}
+
+        tokens = [t.strip() for t in mapping_text.split(',') if t.strip()]
+        mapping: Dict[int, int] = {}
+        for ch_idx, token in enumerate(tokens[:num_channels]):
+            raw_id = int(token, 16)
+            mapping[raw_id] = ch_idx
+        return mapping
     
     def test_parse_packet(self):
         """Test parsing a hex packet with current config."""
@@ -945,23 +1087,34 @@ data to the corresponding graph based on the Port ID header.
             test_bytes = bytes.fromhex(hex_str)
             
             cfg = self.master_receiver.packet_config
-            
+
+            expected_len = self.master_receiver._parse_packet_length(test_bytes, 0)
+            if expected_len is None:
+                raise ValueError("incomplete bytes for configured length field")
+
+            total_len = min(expected_len, len(test_bytes))
+
             # Parse channel ID
             if cfg.use_port_id:
-                raw_ch_id = test_bytes[cfg.port_id_offset] & cfg.port_id_mask
-                ch_id = raw_ch_id - cfg.port_id_base
+                raw_ch_id = self.master_receiver._extract_raw_port_id(test_bytes, 0)
+                ch_id = self.master_receiver._extract_port_id(test_bytes, 0)
                 channel_names = self.format_vars['channel_names'].get().split(',')
                 ch_name = channel_names[ch_id].strip() if 0 <= ch_id < len(channel_names) else f"CH{ch_id}"
             else:
+                raw_ch_id = 0
                 ch_id = 0
                 ch_name = "CH0"
-            
+
             # Parse payload
-            payload = test_bytes[cfg.header_size:]
-            if cfg.use_crc and len(payload) >= cfg.crc_length:
-                payload = payload[:-cfg.crc_length]
+            payload_start = max(cfg.payload_offset, cfg.header_size)
+            payload_end = total_len - (cfg.crc_length if cfg.use_crc else 0)
+            if payload_end < payload_start:
+                raise ValueError(f"invalid payload bounds ({payload_start}>{payload_end})")
+            payload = test_bytes[payload_start:payload_end]
             
-            result = f"✓ Channel: {ch_name} (ID={ch_id}) | Payload: {' '.join(f'{b:02X}' for b in payload)} ({len(payload)} bytes)"
+            trunc_note = " (truncated input)" if len(test_bytes) < expected_len else ""
+            raw_str = f"0x{raw_ch_id:X}" if raw_ch_id is not None else "None"
+            result = f"✓ Channel: {ch_name} (Mapped={ch_id}, Raw={raw_str}) | Packet={expected_len}B{trunc_note} | Payload: {' '.join(f'{b:02X}' for b in payload)} ({len(payload)} bytes)"
             self.test_result_label.configure(text=result, foreground="green")
             
         except Exception as e:
@@ -986,6 +1139,12 @@ data to the corresponding graph based on the Port ID header.
             # Update global channel names
             global CHANNEL_NAMES
             CHANNEL_NAMES = {i: channel_names[i] for i in range(num_channels)}
+
+            # Ensure graph mapping indices remain valid after channel count change
+            for graph_idx in list(self.graph_channel_mapping.keys()):
+                mapped = self.graph_channel_mapping.get(graph_idx, -1)
+                if mapped >= num_channels:
+                    self.graph_channel_mapping[graph_idx] = -1
             
             # Clear and rebuild figure
             self.fig.clear()
@@ -1053,6 +1212,8 @@ data to the corresponding graph based on the Port ID header.
                                     font=("Consolas", 9), foreground=self.port_colors[i])
                     label.pack()
                     self.port_status_labels[i] = label
+
+            self.refresh_channel_selectors()
             
             self.format_status_label.configure(text=f"✓ Rebuilt {num_channels} graphs", foreground="green")
             self.log_message(f"Rebuilt graphs for {num_channels} channels", "info")
@@ -1093,8 +1254,15 @@ data to the corresponding graph based on the Port ID header.
             
             # Summary
             preview += f"Channels: {num_ch} ({', '.join(n.strip() for n in ch_names[:num_ch])})\n"
-            preview += f"Header: {fv['header_size'].get()}B, Payload: {'Variable' if use_len else fv['fixed_payload_size'].get() + 'B'}\n"
-            if use_port: preview += f"CH_ID @ Byte[{fv['port_id_offset'].get()}]: {port_base}~{port_base+num_ch-1} → CH0~CH{num_ch-1}\n"
+            preview += f"Payload Offset: {fv['payload_offset'].get()}B, Payload: {'Variable' if use_len else fv['fixed_payload_size'].get() + 'B'}\n"
+            if use_port:
+                preview += (
+                    f"CH_ID @ Byte[{fv['port_id_offset'].get()}..+{fv['port_id_length'].get()}] "
+                    f"({fv['port_id_byte_order'].get()}): {port_base}~{port_base+num_ch-1} → CH0~CH{num_ch-1}\n"
+                )
+            channel_ids = fv['channel_ids'].get().strip()
+            if channel_ids:
+                preview += f"Explicit ID Map: {channel_ids} (CH0,CH1,...)\n"
             
             # Example
             ex = []
@@ -1116,12 +1284,17 @@ data to the corresponding graph based on the Port ID header.
         """Apply the packet format configuration."""
         try:
             cfg, fv = self.master_receiver.packet_config, self.format_vars
-            
+
             cfg.use_start_marker = fv['use_start_marker'].get()
-            cfg.start_marker_bytes = bytes.fromhex(fv['start_marker'].get().replace(' ', ''))
+            marker_hex = fv['start_marker'].get().replace(' ', '')
+            if cfg.use_start_marker and not marker_hex:
+                raise ValueError("start marker is enabled but empty")
+            cfg.start_marker_bytes = bytes.fromhex(marker_hex) if marker_hex else b''
             cfg.start_marker_length = len(cfg.start_marker_bytes)
             cfg.use_port_id = fv['use_port_id'].get()
             cfg.port_id_offset = int(fv['port_id_offset'].get())
+            cfg.port_id_length = int(fv['port_id_length'].get())
+            cfg.port_id_byte_order = fv['port_id_byte_order'].get()
             cfg.port_id_mask = int(fv['port_id_mask'].get(), 16)
             cfg.port_id_base = int(fv['port_id_base'].get())
             cfg.use_seq_msg_id = fv['use_seq_msg_id'].get()
@@ -1130,15 +1303,37 @@ data to the corresponding graph based on the Port ID header.
             cfg.use_length_field = fv['use_length_field'].get()
             cfg.length_offset = int(fv['length_offset'].get())
             cfg.length_field_size = int(fv['length_field_size'].get())
+            cfg.length_byte_order = fv['length_byte_order'].get()
             cfg.length_adjustment = int(fv['length_adjustment'].get())
             cfg.fixed_payload_size = int(fv['fixed_payload_size'].get())
             cfg.use_crc = fv['use_crc'].get()
             cfg.crc_length = int(fv['crc_length'].get())
-            cfg.header_size = int(fv['header_size'].get())
-            self.master_receiver.num_ports = int(fv['num_channels'].get())
+            cfg.payload_offset = int(fv['payload_offset'].get())
+            cfg.header_size = cfg.payload_offset
+
+            if cfg.port_id_length < 1 or cfg.length_field_size < 1:
+                raise ValueError("field size must be >= 1")
+
+            num_channels = int(fv['num_channels'].get())
+            self.master_receiver.num_ports = num_channels
+
+            channel_names = [n.strip() for n in fv['channel_names'].get().split(',')]
+            while len(channel_names) < num_channels:
+                channel_names.append(f"CH{len(channel_names)}")
+            global CHANNEL_NAMES
+            CHANNEL_NAMES = {i: channel_names[i] for i in range(num_channels)}
+
+            self.master_receiver.channel_id_map = self._parse_channel_id_mapping(
+                fv['channel_ids'].get(),
+                num_channels,
+            )
+
+            # Immediately reflect Packet Format channel settings in Visual Monitor.
+            self.rebuild_graphs()
             
             self.format_status_label.configure(text="✓ Configuration applied!", foreground="green")
-            self.log_message("Packet format configuration updated", "info")
+            map_mode = "explicit ID map" if self.master_receiver.channel_id_map else "mask/base"
+            self.log_message(f"Packet format configuration updated ({map_mode}, visual sync complete)", "info")
             self.root.after(3000, lambda: self.format_status_label.configure(text=""))
         except Exception as e:
             self.format_status_label.configure(text=f"✗ Error: {e}", foreground="red")
@@ -1332,17 +1527,24 @@ data to the corresponding graph based on the Port ID header.
             elif new_size > 100000:
                 new_size = 100000
             
+            for graph_idx in self.graph_axis_limits:
+                self.graph_axis_limits[graph_idx]["x"] = new_size
+                if graph_idx in self.graph_xlimit_vars:
+                    self.graph_xlimit_vars[graph_idx].set(str(new_size))
+
             for port_id in self.master_receiver.port_data:
                 old_data = list(self.master_receiver.port_data[port_id].waveform_buffer)
                 self.master_receiver.port_data[port_id].waveform_buffer = deque(old_data, maxlen=new_size)
             
             # Update x-axis limits
-            for ax in self.axes:
+            for graph_idx, ax in enumerate(self.axes):
                 ax.set_xlim(0, new_size)
+                if graph_idx in self.graph_xlimit_vars:
+                    self.graph_xlimit_vars[graph_idx].set(str(new_size))
             
             self.needs_full_redraw = True
             self.canvas.draw()
-            self.log_message(f"X-axis scale changed to {new_size}", "info")
+            self.log_message(f"X-axis scale changed to {new_size} for all graphs", "info")
         except ValueError:
             self.log_message("Invalid X scale value", "error")
     
@@ -1350,13 +1552,43 @@ data to the corresponding graph based on the Port ID header.
         """Handle Y-axis scale change."""
         try:
             new_y_max = max(1, min(1000000, int(self.y_scale_var.get())))
-            for ax in self.axes: ax.set_ylim(0, new_y_max)
+            for graph_idx in self.graph_axis_limits:
+                self.graph_axis_limits[graph_idx]["y"] = new_y_max
+                if graph_idx in self.graph_ylimit_vars:
+                    self.graph_ylimit_vars[graph_idx].set(str(new_y_max))
+                if graph_idx < len(self.axes):
+                    self.axes[graph_idx].set_ylim(0, new_y_max)
             self.last_ylims.clear()
             self.needs_full_redraw = True
             self.canvas.draw()
-            self.log_message(f"Y-axis scale changed to {new_y_max}", "info")
+            self.log_message(f"Y-axis scale changed to {new_y_max} for all graphs", "info")
         except ValueError:
             self.log_message("Invalid Y scale value", "error")
+
+    def on_graph_axis_limit_change(self, graph_idx):
+        """Update X/Y limits for a single graph."""
+        try:
+            x_limit = max(16, min(100000, int(self.graph_xlimit_vars[graph_idx].get())))
+            y_limit = max(1, min(1000000, int(self.graph_ylimit_vars[graph_idx].get())))
+
+            self.graph_axis_limits[graph_idx]["x"] = x_limit
+            self.graph_axis_limits[graph_idx]["y"] = y_limit
+
+            if graph_idx < len(self.axes):
+                self.axes[graph_idx].set_xlim(0, x_limit)
+                self.axes[graph_idx].set_ylim(0, y_limit)
+
+            # Keep enough history so every graph can display its requested window.
+            required_window = max(limit["x"] for limit in self.graph_axis_limits.values())
+            for port_id in self.master_receiver.port_data:
+                current = list(self.master_receiver.port_data[port_id].waveform_buffer)
+                self.master_receiver.port_data[port_id].waveform_buffer = deque(current, maxlen=required_window)
+
+            self.needs_full_redraw = True
+            self.canvas.draw_idle()
+            self.log_message(f"Graph {graph_idx} axis changed to X={x_limit}, Y={y_limit}", "info")
+        except ValueError:
+            self.log_message(f"Invalid axis value for graph {graph_idx}", "error")
     
     def start_data_update_timer(self):
         """Start periodic data update timer."""
@@ -1457,7 +1689,16 @@ data to the corresponding graph based on the Port ID header.
             if graph_idx < len(self.axes):
                 self.axes[graph_idx].set_title(f'Graph {graph_idx}: None', fontsize=10, fontweight='bold', color='gray')
         else:
-            ch_id = int(ch_str[2:])
+            ch_id = self.channel_label_to_id.get(ch_str)
+            if ch_id is None:
+                # Backward compatibility for legacy values like CH0
+                if ch_str.startswith("CH") and ch_str[2:].isdigit():
+                    ch_id = int(ch_str[2:])
+                else:
+                    self.graph_channel_mapping[graph_idx] = -1
+                    self.graph_channel_vars[graph_idx].set("None")
+                    self.log_message(f"Invalid channel selection: {ch_str}", "warning")
+                    return
             self.graph_channel_mapping[graph_idx] = ch_id
             if graph_idx < len(self.axes):
                 ch_name, color = CHANNEL_NAMES.get(ch_id, f'CH{ch_id}'), self.port_colors[ch_id % len(self.port_colors)]
@@ -1565,6 +1806,15 @@ data to the corresponding graph based on the Port ID header.
             if graph_idx not in self.plot_lines:
                 continue
             x_data, y_data, y_min, y_max = data
+
+            x_limit = self.graph_axis_limits.get(graph_idx, {}).get("x", 2048)
+            y_limit = self.graph_axis_limits.get(graph_idx, {}).get("y", 256)
+
+            if len(y_data) > x_limit:
+                y_data = y_data[-x_limit:]
+                x_data = np.arange(len(y_data))
+            else:
+                x_data = np.arange(len(y_data))
             
             # Skip if no data change (check last point only - fast)
             data_hash = (len(y_data), y_data[-1] if len(y_data) > 0 else 0)
@@ -1573,16 +1823,9 @@ data to the corresponding graph based on the Port ID header.
             self.last_data_hash[graph_idx] = data_hash
             
             self.plot_lines[graph_idx].set_data(x_data, y_data)
-            
-            # Update y-axis only if significantly changed
-            if len(y_data) > 10 and graph_idx < len(self.axes):
-                margin = max(10, (y_max - y_min) * 0.1)
-                new_ylim = (max(0, y_min - margin), min(256, y_max + margin))
-                old_ylim = self.last_ylims.get(graph_idx)
-                if old_ylim is None or abs(new_ylim[0] - old_ylim[0]) > 5 or abs(new_ylim[1] - old_ylim[1]) > 5:
-                    self.axes[graph_idx].set_ylim(new_ylim)
-                    self.last_ylims[graph_idx] = new_ylim
-                    self.needs_full_redraw = True
+            if graph_idx < len(self.axes):
+                self.axes[graph_idx].set_xlim(0, x_limit)
+                self.axes[graph_idx].set_ylim(0, y_limit)
             
             graphs_to_update.append(graph_idx)
         

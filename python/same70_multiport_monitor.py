@@ -490,7 +490,8 @@ class PortManager:
             
         self.last_cleanup_time = current_time
     
-    def send_sample_packets(self, waveform_type: WaveformType, num_samples: int, max_packet_size: int, tx_config: Optional[TxPacketFormatConfig] = None):
+    def send_sample_packets(self, waveform_type: WaveformType, num_samples: int, max_packet_size: int,
+                            tx_config: Optional[TxPacketFormatConfig] = None, packet_limit: Optional[int] = None):
         """Send sample packets using CommandGenerator or custom format.
         
         Returns:
@@ -520,6 +521,10 @@ class PortManager:
             else:
                 # Generate custom format packets
                 packets = self._generate_custom_packets(data_bytes, max_packet_size, tx_config)
+
+            # Optional packet cap for one-shot single packet send
+            if packet_limit is not None:
+                packets = packets[:max(0, packet_limit)]
             
             # DEBUG: Log packet generation info
             if self.debug_mode:
@@ -840,7 +845,7 @@ class MultiPortCommMonitor:
             port_frame,
             textvariable=widgets['samples_var'],
             width=8,
-            values=["128", "256", "512", "1024"],
+            values=["64", "128", "255", "256", "512"],
             state="readonly"
         )
         widgets['samples_combo'].grid(row=2, column=3, sticky="w", padx=(0, 5), pady=(5, 0))
@@ -852,7 +857,7 @@ class MultiPortCommMonitor:
             port_frame,
             textvariable=widgets['pkt_size_var'],
             width=8,
-            values=["64", "128", "256", "512"],
+            values=["64", "128", "255", "256", "512"],
             state="readonly"
         )
         widgets['pkt_size_combo'].grid(row=2, column=5, sticky="w", padx=(0, 5), pady=(5, 0))
@@ -864,6 +869,14 @@ class MultiPortCommMonitor:
             command=lambda p=port_id: self.toggle_sample_packets(p)
         )
         widgets['sample_btn'].grid(row=2, column=6, sticky="ew", pady=(5, 0))
+
+        # Single sample packet send button
+        widgets['sample_once_btn'] = ttk.Button(
+            port_frame,
+            text="⏭ 1 Packet",
+            command=lambda p=port_id: self.send_single_sample_packet(p)
+        )
+        widgets['sample_once_btn'].grid(row=2, column=7, sticky="ew", padx=(5, 0), pady=(5, 0))
         
         # Row 3: Sample Packet Timing Controls
         timing_label = ttk.Label(port_frame, text="TX Timing:")
@@ -1067,7 +1080,7 @@ class MultiPortCommMonitor:
         ttk.Combobox(
             payload_frame,
             textvariable=self.tx_samples_var,
-            values=["64", "128", "256", "512", "1024", "2048"],
+            values=["64", "128", "256", "512", "1024", "2048", "255"],
             state="readonly",
             width=10
         ).grid(row=0, column=3, padx=(0, 20))
@@ -1078,7 +1091,7 @@ class MultiPortCommMonitor:
         ttk.Combobox(
             payload_frame,
             textvariable=self.tx_max_pkt_var,
-            values=["64", "128", "256", "512", "1024"],
+            values=["64", "128", "256", "512", "1024", "255"],
             state="readonly",
             width=10
         ).grid(row=0, column=5)
@@ -1772,6 +1785,60 @@ class MultiPortCommMonitor:
             # Stop sending sample packets
             manager.sample_packet_running = False
             widgets['sample_btn'].configure(text="▶ Start Sample")
+
+    def send_single_sample_packet(self, port_id):
+        """Send exactly one sample packet for specified port."""
+        manager = self.port_managers[port_id]
+        widgets = self.port_widgets[port_id]
+
+        if not manager.is_connected:
+            port_name = "Master Device" if port_id == 6 else f"Port {port_id + 1}"
+            messagebox.showwarning("Not Connected", f"{port_name} is not connected.")
+            return
+
+        try:
+            # Get TX config for this port (only for ports 0-5)
+            tx_config = self.tx_packet_configs.get(port_id) if port_id < 6 else None
+
+            # Select source of sample settings
+            if tx_config and not tx_config.use_ccsds_header:
+                waveform_str = tx_config.waveform_type
+                num_samples = tx_config.num_samples
+                max_packet_size = tx_config.max_packet_size
+            else:
+                waveform_str = widgets['waveform_var'].get()
+                num_samples = int(widgets['samples_var'].get())
+                max_packet_size = int(widgets['pkt_size_var'].get())
+
+            waveform_map = {
+                "SINE": WaveformType.SINE,
+                "TRIANGLE": WaveformType.TRIANGLE,
+                "SAWTOOTH": WaveformType.SAWTOOTH,
+                "SQUARE": WaveformType.SQUARE
+            }
+            waveform_type = waveform_map.get(waveform_str, WaveformType.SINE)
+
+            num_packets, total_bytes = manager.send_sample_packets(
+                waveform_type,
+                num_samples,
+                max_packet_size,
+                tx_config,
+                packet_limit=1
+            )
+
+            port_name = "Master Device" if port_id == 6 else f"Port {port_id + 1}"
+            if num_packets > 0:
+                self.log_message(
+                    f"{port_name}: Sent single sample packet ({total_bytes} bytes) [{waveform_str}]",
+                    "info"
+                )
+            else:
+                self.log_message(f"{port_name}: No sample packet sent", "warning")
+
+        except ValueError as e:
+            self.log_message(f"Port {port_id + 1}: Invalid parameter: {e}", "error")
+        except Exception as e:
+            self.log_message(f"Port {port_id + 1}: Single sample packet error: {e}", "error")
     
     def calculate_timing_preview(self, port_id):
         """Calculate and display timing preview based on current settings and TX config."""
